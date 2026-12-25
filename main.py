@@ -1,4 +1,7 @@
 import argparse
+import re
+from collections import defaultdict
+from functools import lru_cache
 
 import music21
 
@@ -6,101 +9,123 @@ from PIL import Image, ImageDraw, ImageFont, features
 
 import freetype
 
-# --------------------------------- 辅助函数 ---------------------------------
+# --------------------------------- 全局布局 ---------------------------------
 
-def render_glyph_to_image(font_path, char_code, font_size=80):
+LINE_SPACING = 12          # 相邻两条线的间距
+LINE_COUNT = 7
+
+CANVAS_WIDTH = 1600        # 画布宽度，超出后自动换行
+MARGIN_LEFT = 60
+MARGIN_RIGHT = 40
+TITLE_HEIGHT = 40
+
+PIXELS_PER_BEAT = 80       # 一拍的基本宽度
+MIN_NOTE_GAP = 28          # 相邻两个音的最小间距，避免短音符挤在一起
+MEASURE_PADDING = 10       # 小节线与第一个音之间的留白
+TIME_SIGNATURE_WIDTH = 22
+
+KEY_LABEL_HEIGHT = 22      # 每行谱表上方留给调号文字的高度
+NAME_LABEL_HEIGHT = 12     # 每行音名文字的高度
+STAFF_GAP = 14             # 高音谱与低音谱之间的留白
+SYSTEM_GAP = 30            # 两行谱之间的留白
+
+NOTE_FONT_SIZE = 45
+SYMBOL_FONT_SIZE = 40      # 休止符、变音记号
+HEAD_WIDTH = 14            # 符头宽度
+STEM_HEIGHT = 40           # 符干高出符头中心的高度
+ACCIDENTAL_WIDTH = 12      # 一列变音记号的宽度
+
+# 注意：必须用 Bravura.otf，不能用 BravuraText.otf。
+# Bravura 的音符中心就在基线上（y=0），按基线对齐即可落在线上；
+# BravuraText 是给正文排版用的，字形整体上移了 0.4 个字号，
+# 按基线对齐会让所有音符偏高一条线以上。
+musicFontPath = "assets/bravura-bravura-1.392/redist/otf/Bravura.otf"
+
+
+# --------------------------------- 字形 ---------------------------------
+
+# 时值类型 -> (带符干符尾的完整音符, 单独的符头)
+NOTE_GLYPHS = {
+    "breve": ("\uE1D0", "\uE0A0"),
+    "whole": ("\uE1D2", "\uE0A2"),
+    "half": ("\uE1D3", "\uE0A3"),
+    "quarter": ("\uE1D5", "\uE0A4"),
+    "eighth": ("\uE1D7", "\uE0A4"),
+    "16th": ("\uE1D9", "\uE0A4"),
+    "32nd": ("\uE1DB", "\uE0A4"),
+    "64th": ("\uE1DD", "\uE0A4"),
+    "128th": ("\uE1DF", "\uE0A4"),
+}
+
+REST_GLYPHS = {
+    "breve": "\uE4E2",
+    "whole": "\uE4E3",
+    "half": "\uE4E4",
+    "quarter": "\uE4E5",
+    "eighth": "\uE4E6",
+    "16th": "\uE4E7",
+    "32nd": "\uE4E8",
+    "64th": "\uE4E9",
+    "128th": "\uE4EA",
+}
+
+ACCIDENTAL_GLYPHS = {
+    1: "\uE262",   # 升
+    -1: "\uE260",  # 降
+    2: "\uE263",   # 重升
+    -2: "\uE264",  # 重降
+}
+NATURAL_GLYPH = "\uE261"
+
+
+@lru_cache(maxsize=None)
+def render_glyph_to_image(font_path, char_code, font_size):
     """
-    使用 FreeType 渲染一个字符（通过 Unicode 码点）为 PIL Image（灰度图，透明背景）。
-    返回 (image, bearing_y) 其中 bearing_y 是字形顶部的偏移（相对于基线）。
+    使用 FreeType 渲染一个字符为 PIL Image（RGBA，黑色字，透明背景）。
+    返回 (image, bearing_x, bearing_y)：位图左上角相对于字形原点的偏移，
+    bearing_y 是基线到位图顶部的距离（向上为正）。
     """
     face = freetype.Face(font_path)
     face.set_char_size(font_size * 64)
-
     face.load_char(char_code, freetype.FT_LOAD_RENDER)
 
     glyph = face.glyph
     bitmap = glyph.bitmap
+    width, height, pitch = bitmap.width, bitmap.rows, bitmap.pitch
+    buffer_data = bytes(bitmap.buffer)
 
-    width = bitmap.width
-    height = bitmap.rows
-    pitch = bitmap.pitch
+    # pitch（行步长）可能大于 width，逐行去除填充字节
+    if pitch != width:
+        buffer_data = b"".join(
+            buffer_data[row * pitch:row * pitch + width] for row in range(height)
+        )
 
-    buffer_data = bitmap.buffer
-    if isinstance(buffer_data, list):
-        buffer_data = bytes(buffer_data)
-    else:
-        buffer_data = bytes(buffer_data)
-
-    # 【修复】正确处理 bitmap pitch（行步长）：当 pitch != width 时，逐行去除填充字节
-    if height > 0 and width > 0 and pitch != width:
-        rows_data = []
-        for row in range(height):
-            start = row * pitch
-            rows_data.append(buffer_data[start:start + width])
-        buffer_data = b''.join(rows_data)
-
-    # 1. 创建 Alpha 通道：FreeType 的 buffer 直接就是 Alpha 掩码
-    alpha = Image.frombytes('L', (width, height), buffer_data)
-
-    # 2. 创建颜色通道：我们要黑色的字
-    black_layer = Image.new('L', (width, height), 0)
-
-    # 3. 合并
-    img_rgba = Image.merge('LA', (black_layer, alpha))
-    bearing_y = glyph.bitmap_top
-    return img_rgba, bearing_y
+    # FreeType 的 buffer 直接就是 Alpha 掩码
+    alpha = Image.frombytes("L", (width, height), buffer_data)
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 255))
+    image.putalpha(alpha)
+    return image, glyph.bitmap_left, glyph.bitmap_top
 
 
-def get_time_sorted_events(stream, event_class):
-    events = stream.flat.getElementsByClass(event_class)
-    return sorted(events, key=lambda e: e.offset)
+def paste_glyph(canvas, char_code, x, y, font_size):
+    """把字形的原点（基线左端）对齐到 (x, y)。"""
+    image, bearing_x, bearing_y = render_glyph_to_image(
+        musicFontPath, char_code, font_size
+    )
+    canvas.paste(image, (round(x) + bearing_x, round(y) - bearing_y), image)
 
 
-def get_rest_shape(duration):
-    if duration >= 3.9:
-        char_code = "\uE4E5"
-        rest_type = "full"
-    elif duration >= 1.9:
-        char_code = "\uE4E4"
-        rest_type = "half"
-    elif duration >= 0.9:
-        char_code = "\uE4E5"
-        rest_type = "quarter"
-    elif duration >= 0.45:
-        char_code = "\uE4E6"
-        rest_type = "eighth"
-    elif duration >= 0.225:
-        char_code = "\uE4E7"
-        rest_type = "16th"
-    else:
-        char_code = "\uE4E8"
-        rest_type = "other"
-
-    glyph_img, bearing_y = render_glyph_to_image(musicFontPath, char_code, font_size=50)
-    return rest_type, glyph_img, bearing_y
-
-
-def get_note_shape(duration):
-    if duration >= 3.9:
-        note_type = "full"
-        char_code = "\uE1D2"
-    elif duration >= 1.9:
-        note_type = "half"
-        char_code = "\uE1D3"
-    elif duration >= 0.9:
-        note_type = "quarter"
-        char_code = "\uE1D5"
-    elif duration >= 0.45:
-        note_type = "eighth"
-        char_code = "\uE1D7"
-    elif duration >= 0.225:
-        note_type = "16th"
-        char_code = "\uE1D9"
-    else:
-        note_type = "other"
-        char_code = "\uE1D5"
-    glyph_img, bearing_y = render_glyph_to_image(musicFontPath, char_code, font_size=36)
-    return note_type, glyph_img, bearing_y
+def get_duration_type(el):
+    """返回 NOTE_GLYPHS 里的时值类型；music21 给不出单一类型时按时值长度取近似。"""
+    if el.duration.type in NOTE_GLYPHS:
+        return el.duration.type
+    for name, length in (
+        ("breve", 8), ("whole", 4), ("half", 2), ("quarter", 1),
+        ("eighth", 0.5), ("16th", 0.25), ("32nd", 0.125), ("64th", 0.0625),
+    ):
+        if el.quarterLength >= length:
+            return name
+    return "128th"
 
 
 # --------------------------------- 谱表配置 ---------------------------------
@@ -116,29 +141,14 @@ TREBLE = StaffConfig(60, "高音")
 # 低音谱：第一线 = C3 (48)
 BASS = StaffConfig(48, "低音")
 
-
-# --------------------------------- 全局布局 ---------------------------------
-
-LINE_SPACING = 12
-NOTE_HEAD_R = 6
-PIXELS_PER_BEAT = 80
-
-STAFF_TOP_Y = 300
-STAFF_GAP = 200
-BASS_TOP_Y = STAFF_TOP_Y + STAFF_GAP
+SOLFEGE = ("do", "re", "mi", "fa", "so", "la", "si")
 
 
-# 【修复】用音名+八度计算线位偏移，取代原来的 MIDI 半音遍历法
-# 原方法的缺陷：MIDI 编号无法区分同音异名（如 G#3 和 Ab3 都是 MIDI 56），
-# 从 C 向下遍历消耗半音时会停在相邻的自然音级上，导致带升降号的音符定位到错误的线。
 def get_line_offset_from_pitch(note_step, note_octave, base_midi) -> int:
     """
     根据音名字母和八度计算线位偏移。
 
-    Args:
-        note_step: 音名字母 'C', 'D', 'E', 'F', 'G', 'A', 'B'
-        note_octave: 八度数（整数），如 C4 的 octave=4
-        base_midi: 谱表第一线（最下线）对应的 MIDI 编号
+    用音名而不是 MIDI 编号，因为 MIDI 无法区分同音异名（如 G#3 和 Ab3）。
 
     Returns:
         line_offset: 整数。0 = 第一线（do），正数 = 向上，负数 = 向下加线。
@@ -148,240 +158,376 @@ def get_line_offset_from_pitch(note_step, note_octave, base_midi) -> int:
     return NOTE_TO_LINE[note_step] + (note_octave - base_octave) * 7
 
 
+class Staff:
+    """一个声部的全部音符，按起始时间分组。"""
+
+    def __init__(self, config, part):
+        self.config = config
+        self.events = defaultdict(list)
+        for el in part.flatten().notesAndRests:
+            if el.isRest or el.isNote or (
+                el.isChord and not isinstance(el, music21.harmony.Harmony)
+            ):
+                self.events[el.offset].append(el)
+
+    def line_offset(self, pitch):
+        return get_line_offset_from_pitch(
+            pitch.step, pitch.octave, self.config.base_midi
+        )
+
+    def pitches_at(self, onset):
+        """该时刻的所有音高，从高到低，去重。"""
+        found = {
+            p.nameWithOctave: p
+            for el in self.events.get(onset, []) if not el.isRest
+            for p in el.pitches
+        }
+        return sorted(
+            found.values(), key=lambda p: (self.line_offset(p), p.ps), reverse=True
+        )
+
+    def accidentals_at(self, onset):
+        """
+        返回 [(线位, 字形, 列号)]。变音记号比线间距高，
+        上下相邻的记号要错开成多列，列号 0 最靠近符头。
+        """
+        result = []
+        column_bottoms = []
+        for pitch in self.pitches_at(onset):
+            acc = pitch.accidental
+            if acc is None:
+                continue
+            char = NATURAL_GLYPH if acc.name == "natural" else ACCIDENTAL_GLYPHS.get(acc.alter)
+            if char is None:
+                continue
+            offset = self.line_offset(pitch)
+            for column, bottom in enumerate(column_bottoms):
+                if bottom - offset >= 3:
+                    column_bottoms[column] = offset
+                    break
+            else:
+                column = len(column_bottoms)
+                column_bottoms.append(offset)
+            result.append((offset, char, column))
+        return result
+
+    def accidental_width(self, onset):
+        columns = [column for _, _, column in self.accidentals_at(onset)]
+        return (max(columns) + 1) * ACCIDENTAL_WIDTH if columns else 0
+
+
+# --------------------------------- 横向布局 ---------------------------------
+
+class MeasureLayout:
+    """一个小节的横向布局，所有 x 都相对于小节线。高低音谱共用，保证左右手对齐。"""
+
+    def __init__(self, start, end, staves, time_signatures):
+        self.start = start
+        self.end = end
+        self.x = 0          # 小节线的绝对位置，换行后才确定
+        self.scale = 1.0
+        self.time_signature = next(
+            (ts for offset, ts in time_signatures if start <= offset < end), None
+        )
+
+        onsets = sorted({
+            onset for staff in staves for onset in staff.events if start <= onset < end
+        })
+        self.note_x = {}
+        x = MEASURE_PADDING
+        if self.time_signature is not None:
+            x += TIME_SIGNATURE_WIDTH
+
+        previous = None
+        for onset in onsets:
+            left = max(staff.accidental_width(onset) for staff in staves)
+            if previous is None:
+                x += float(onset - start) * PIXELS_PER_BEAT + left
+            else:
+                x += max(
+                    MIN_NOTE_GAP,
+                    float(onset - previous) * PIXELS_PER_BEAT,
+                    HEAD_WIDTH + 6 + left,
+                )
+            self.note_x[onset] = x
+            previous = onset
+
+        last = start if previous is None else previous
+        self.width = x + max(MIN_NOTE_GAP, float(end - last) * PIXELS_PER_BEAT)
+
+    def x_of(self, onset):
+        return self.x + self.note_x[onset] * self.scale
+
+
+def build_measures(staves, parts, time_signatures):
+    end_time = max(
+        (el.offset + el.quarterLength
+         for staff in staves for els in staff.events.values() for el in els),
+        default=4.0,
+    )
+    starts = sorted({
+        m.offset for part in parts
+        for m in part.getElementsByClass(music21.stream.Measure)
+        if m.offset < end_time
+    }) or [0.0]
+    return [
+        MeasureLayout(start, end, staves, time_signatures)
+        for start, end in zip(starts, starts[1:] + [end_time])
+    ]
+
+
+def break_into_systems(measures):
+    """按画布宽度把小节分成多行，并把除最后一行外的每行拉伸到同宽。"""
+    available = CANVAS_WIDTH - MARGIN_LEFT - MARGIN_RIGHT
+    systems = []
+    used = 0
+    for measure in measures:
+        if not systems or used + measure.width > available:
+            systems.append([])
+            used = 0
+        systems[-1].append(measure)
+        used += measure.width
+
+    for system in systems:
+        natural = sum(m.width for m in system)
+        scale = max(1.0, available / natural) if system is not systems[-1] else 1.0
+        x = MARGIN_LEFT
+        for measure in system:
+            measure.x = x
+            measure.scale = scale
+            measure.width *= scale
+            x += measure.width
+    return systems
+
+
 # --------------------------------- 绘制函数 ---------------------------------
 
-def draw_staff(
-    draw,
-    config: StaffConfig,
-    staff_y,
-    notes_and_rests,
-    key_timeline,
-    start_x,
-    canvas_width,
-    font,
-    music_font,
-    当前谱表的小节,
-    offset_map,
-    canvas,
-):
-    base_midi = config.base_midi
+def draw_note(canvas, draw, staff, el, x, staff_y):
+    """绘制单音或和弦：最高音用完整音符，其余的音画符头并用符干连起来。"""
+    offsets = sorted({staff.line_offset(p) for p in el.pitches})
+    note_glyph, head_glyph = NOTE_GLYPHS[get_duration_type(el)]
 
-    # 七条线的 Y 坐标 (线1=最下)
-    line_y = []
-    for i in range(7):
-        y = staff_y - i * LINE_SPACING
-        line_y.append(y)
+    # 加线：从谱表边缘到音符之间，每个自然音级一条短线
+    for line in list(range(LINE_COUNT, offsets[-1] + 1)) + list(range(offsets[0], 0)):
+        y = staff_y - line * LINE_SPACING
+        draw.line((x - 4, y, x + HEAD_WIDTH + 4, y), fill="black", width=1)
 
-    # 画七条线
-    for i, y in enumerate(line_y):
-        if i == 0:
-            text = "do"
-        elif i == 1:
-            text = "re"
-        elif i == 2:
-            text = "mi"
-        elif i == 3:
-            text = "fa"
-        elif i == 4:
-            text = "so"
-        elif i == 5:
-            text = "la"
-        elif i == 6:
-            text = "si"
-        draw.text((40 - 6, y), text, fill="black")
-        draw.line((40, y, canvas_width - 40, y), fill="black", width=1)
+    top_y = staff_y - offsets[-1] * LINE_SPACING
+    paste_glyph(canvas, note_glyph, x, top_y, NOTE_FONT_SIZE)
+    for offset in offsets[:-1]:
+        paste_glyph(canvas, head_glyph, x, staff_y - offset * LINE_SPACING, NOTE_FONT_SIZE)
+    if len(offsets) > 1 and get_duration_type(el) not in ("whole", "breve"):
+        stem_x = round(x) + HEAD_WIDTH - 1
+        draw.line((stem_x, top_y, stem_x, staff_y - offsets[0] * LINE_SPACING),
+                  fill="black", width=1)
 
-    # 画拍号
-    time_num_y = (line_y[3] + line_y[6]) / 2
-    time_den_y = (line_y[0] + line_y[2]) / 2
+    for offset in offsets:
+        draw_dots(draw, el, x + HEAD_WIDTH, staff_y - offset * LINE_SPACING)
 
-    if config.name == "高音":
-        time_events = get_time_sorted_events(score, music21.meter.TimeSignature)
-        for ts in time_events:
-            x = start_x
-            draw.text(
-                (x - 20, time_num_y - 10), str(ts.numerator), fill="black", font=font
-            )
-            draw.text(
-                (x - 20, time_den_y - 10), str(ts.denominator), fill="black", font=font
-            )
 
-    # 画调号标记
-    prev_key = None
-    for offset, tonic_name, mode in key_timeline:
-        if (tonic_name, mode) != prev_key:
-            label = f"Key: {tonic_name}" + ("m" if mode == "minor" else "")
-            x = start_x + offset * PIXELS_PER_BEAT
-            draw.text((x - 30, line_y[6] - 18), label, fill="darkblue", font=font)
-            prev_key = (tonic_name, mode)
+def draw_rest(canvas, draw, el, x, staff_y):
+    rest_type = get_duration_type(el)
+    line3_y = staff_y - 2 * LINE_SPACING
+    if rest_type == "whole":      # 第三线上方
+        y = line3_y - LINE_SPACING
+    elif rest_type == "half":     # 第三线下方
+        y = line3_y + LINE_SPACING
+    else:
+        y = line3_y
+    paste_glyph(canvas, REST_GLYPHS[rest_type], x, y, SYMBOL_FONT_SIZE)
+    draw_dots(draw, el, x + HEAD_WIDTH, y)
 
-    # 画小节线
-    for m in 当前谱表的小节:
-        x = start_x + m.offset * PIXELS_PER_BEAT
-        top_y = line_y[6]
-        bottom_y = line_y[0]
-        draw.line((x, top_y, x, bottom_y), fill="black", width=1)
 
-    # 处理音符/休止符
-    for el in notes_and_rests:
-        offset = el.offset
-        x = start_x + offset * PIXELS_PER_BEAT
+def draw_dots(draw, el, x, y):
+    for i in range(el.duration.dots):
+        cx, cy = x + 5 + i * 5, y - LINE_SPACING / 2
+        draw.ellipse((cx - 1.5, cy - 1.5, cx + 1.5, cy + 1.5), fill="black")
 
-        if el.isRest:
-            duration, img, bearing_y = get_rest_shape(el.quarterLength)
 
-            line3_y = line_y[2]
-            if duration == "full":
-                y = line3_y - LINE_SPACING
-            elif duration == "half":
-                y = line3_y + LINE_SPACING
-            else:
-                y = line3_y
+def draw_staff(canvas, draw, staff, system, staff_y, label_y):
+    """
+    绘制一行谱表。
 
-            pasete_y = y - bearing_y
-            if img.mode != 'RGBA':
-                img = img.convert('RGBA')
-            canvas.paste(img, (int(x), int(pasete_y)), img)
-            continue
+    Args:
+        staff_y: 第一线（最下线）的 Y 坐标
+        label_y: 音名文字第一行的 Y 坐标
+    """
+    line_y = [staff_y - i * LINE_SPACING for i in range(LINE_COUNT)]
+    right = system[-1].x + system[-1].width
 
-        elif el.isNote:
-            # 【修复】使用音名+八度计算线位，取代 MIDI 编号遍历
-            line_offset = get_line_offset_from_pitch(
-                el.pitch.step, el.pitch.octave, base_midi
-            )
+    # 七条线和唱名
+    for y, text in zip(line_y, SOLFEGE):
+        draw.text((MARGIN_LEFT - 6, y), text, fill="black", font=smallFont, anchor="rm")
+        draw.line((MARGIN_LEFT, y, right, y), fill="black", width=1)
 
-            # 计算符头 Y（线位对应的 Y 坐标）
-            note_y = staff_y - line_offset * LINE_SPACING
+    # 小节线
+    for x in [m.x for m in system] + [right]:
+        draw.line((x, line_y[-1], x, line_y[0]), fill="black", width=1)
 
-            # 绘制加线
-            if line_offset < 0 or line_offset > 6:
-                draw.line(
-                    (x - 3, note_y, x + 3, note_y),
-                    fill="black",
-                    width=1,
+    for measure in system:
+        # 拍号：分子在第 4-7 线之间，分母在第 1-3 线之间
+        ts = measure.time_signature
+        if ts is not None:
+            x = measure.x + MEASURE_PADDING + TIME_SIGNATURE_WIDTH / 2 - 4
+            for number, y in (
+                (ts.numerator, (line_y[3] + line_y[6]) / 2),
+                (ts.denominator, (line_y[0] + line_y[2]) / 2),
+            ):
+                draw.text((x, y), str(number), fill="black", font=chineseFont, anchor="mm")
+
+        for onset in measure.note_x:
+            x = measure.x_of(onset)
+            for el in staff.events.get(onset, []):
+                if el.isRest:
+                    draw_rest(canvas, draw, el, x, staff_y)
+                else:
+                    draw_note(canvas, draw, staff, el, x, staff_y)
+
+            for offset, char, column in staff.accidentals_at(onset):
+                paste_glyph(
+                    canvas, char, x - (column + 1) * ACCIDENTAL_WIDTH,
+                    staff_y - offset * LINE_SPACING, SYMBOL_FONT_SIZE,
                 )
 
-            # -------- 符头 --------
-            duration, img, bearing_y = get_note_shape(el.quarterLength)
-            if img.mode != 'RGBA':
-                img = img.convert('RGBA')
-
-            # bearing_y = bitmap_top，即从基线（音符中心）到字形位图顶部的像素距离
-            # paste_y = note_y - bearing_y  →  基线对齐到 note_y
-            pasete_y = note_y - bearing_y
-            canvas.paste(img, (int(x), int(pasete_y)), img)
-
-            draw.text((x, note_y + 24), str(el.pitch), fill="black", font=smallFont)
-
-            # -------- 临时变音记号 --------
-            acc = el.pitch.accidental
-            if acc is not None and acc.alter != 0:
-                if acc.alter == 1:
-                    symbol, acc_bearing_y = render_glyph_to_image(
-                        musicFontPath, "\uE262", font_size=36
-                    )
-                elif acc.alter == -1:
-                    symbol, acc_bearing_y = render_glyph_to_image(
-                        musicFontPath, "\uE260", font_size=36
-                    )
-                if symbol.mode != 'RGBA':
-                    symbol = symbol.convert('RGBA')
-                # 【修复】变音记号也需要用 bearing_y 垂直居中对齐到 note_y
-                acc_paste_y = note_y - acc_bearing_y
-                canvas.paste(
-                    symbol, (int(x - symbol.width - 2), int(acc_paste_y)), symbol
+            for row, pitch in enumerate(staff.pitches_at(onset)):
+                draw.text(
+                    (x + HEAD_WIDTH / 2, label_y + row * NAME_LABEL_HEIGHT),
+                    pitch.nameWithOctave.replace("-", "b"),
+                    fill="black", font=smallFont, anchor="mt",
                 )
 
-            # 还原记号
-            elif acc is not None and acc.name == "natural":
-                symbol, acc_bearing_y = render_glyph_to_image(
-                    musicFontPath, "\uE261", font_size=36
-                )
-                if symbol.mode != 'RGBA':
-                    symbol = symbol.convert('RGBA')
-                acc_paste_y = note_y - acc_bearing_y
-                canvas.paste(
-                    symbol, (int(x - symbol.width - 2), int(acc_paste_y)), symbol
-                )
 
-        elif el.isChord:
-            notes = el.notes
-            for note in notes:
-                line_offset = get_line_offset_from_pitch(note.pitch.step, note.pitch.octave, base_midi)
-                note_y = staff_y - line_offset * LINE_SPACING
-                duration, img, bearing_y = get_note_shape(note.quarterLength)
-                if img.mode != 'RGBA':
-                    img = img.convert('RGBA')
-                canvas.paste(img, (int(x), int(note_y - bearing_y)), img)
-            pass
+def measure_staff_extent(staff, system):
+    """返回该行谱表在第一线以上、以下各需要多少像素，以及音名文字的行数。"""
+    highest, lowest, rows = LINE_COUNT - 1, 0, 0
+    above = highest * LINE_SPACING
+    for measure in system:
+        for onset in measure.note_x:
+            pitches = staff.pitches_at(onset)
+            if pitches:
+                highest = staff.line_offset(pitches[0])
+                above = max(above, highest * LINE_SPACING + STEM_HEIGHT)
+                lowest = min(lowest, staff.line_offset(pitches[-1]))
+                rows = max(rows, len(pitches))
+    return above + 8, -lowest * LINE_SPACING + 12, rows
 
 
 # --------------------------------- 主入口 ---------------------------------
 
+def get_key_timeline(score):
+    """返回 [(时间, 文字)]，只保留真正发生变化的调号。"""
+    timeline = {}
+    for k in score.flatten().getElementsByClass(music21.key.KeySignature):
+        # Key 已经带有调式；对它再调用 asKey() 会把小调变成大调
+        kobj = k if isinstance(k, music21.key.Key) else k.asKey()
+        name = kobj.tonic.name.replace("-", "b")
+        timeline.setdefault(k.offset, name + ("m" if kobj.mode == "minor" else ""))
+    timeline.setdefault(0.0, "C")
+
+    changes = []
+    for offset, name in sorted(timeline.items()):
+        if not changes or changes[-1][1] != name:
+            changes.append((offset, name))
+    return changes
+
+
 def draw_seven_staff(score: music21.stream.Score, output_path: str):
-    global score_ref
-    score_ref = score
+    parts = list(score.parts)[:2]
+    staves = [Staff(config, part) for config, part in zip((TREBLE, BASS), parts)]
 
-    parts = list(score.parts)
-    if len(parts) == 1:
-        treble_part = parts[0]
-        bass_part = None
-    else:
-        treble_part = parts[0]
-        bass_part = parts[1]
+    time_signatures = sorted(
+        {ts.offset: ts for ts in
+         score.flatten().getElementsByClass(music21.meter.TimeSignature)}.items()
+    )
+    measures = build_measures(staves, parts, time_signatures)
+    systems = break_into_systems(measures)
+    key_timeline = get_key_timeline(score)
 
-    treble_notes = list(treble_part.flat.notesAndRests) if treble_part else []
-    bass_notes = list(bass_part.flat.notesAndRests) if bass_part else []
+    # 先确定每行谱表的 Y 坐标（由该行实际的最高、最低音决定），再创建画布
+    rows = []
+    y = TITLE_HEIGHT
+    for system in systems:
+        key_y = y
+        y += KEY_LABEL_HEIGHT
+        placed = []
+        for staff in staves:
+            above, below, label_rows = measure_staff_extent(staff, system)
+            staff_y = y + above
+            label_y = staff_y + below
+            placed.append((staff, staff_y, label_y))
+            y = label_y + label_rows * NAME_LABEL_HEIGHT + STAFF_GAP
+        rows.append((system, key_y, placed))
+        y += SYSTEM_GAP
 
-    treble_measures = treble_part.getElementsByClass(music21.stream.Measure)
-    bass_measures = bass_part.getElementsByClass(music21.stream.Measure)
-
-    all_notes = treble_notes + bass_notes
-    max_time = max((el.offset + el.quarterLength for el in all_notes), default=4)
-
-    canvas_width = int(max(1000, 80 + max_time * PIXELS_PER_BEAT + 100))
-    canvas_height = int(BASS_TOP_Y + 7 * LINE_SPACING + 80)
-
-    img = Image.new("RGB", (canvas_width, canvas_height), "white")
-    draw = ImageDraw.Draw(img)
+    # 单个小节比画布还宽时，加宽画布
+    canvas_width = max(
+        [CANVAS_WIDTH] + [int(s[-1].x + s[-1].width) + MARGIN_RIGHT for s in systems]
+    )
+    canvas = Image.new("RGB", (canvas_width, int(y)), "white")
+    draw = ImageDraw.Draw(canvas)
 
     title = score.metadata.title or "Untitled"
-    draw.text((0, 0), title, font=chineseFont, fill="black")
+    draw.text((canvas_width / 2, 10), title, font=chineseFont, fill="black", anchor="mt")
 
-    key_events = get_time_sorted_events(score, music21.key.KeySignature)
-    key_timeline = []
-    for k in key_events:
-        kobj = k.asKey()
-        tonic = kobj.tonic.name
-        mode = kobj.mode
-        key_timeline.append((k.offset, tonic, mode))
-    if not key_timeline or key_timeline[0][0] > 0:
-        key_timeline.insert(0, (0.0, "C", "major"))
+    for system, key_y, placed in rows:
+        # 调号文字标在小节上方
+        for measure in system:
+            for offset, name in key_timeline:
+                if measure.start <= offset < measure.end:
+                    draw.text((measure.x, key_y), f"Key: {name}",
+                              fill="darkblue", font=chineseFont)
+        for staff, staff_y, label_y in placed:
+            draw_staff(canvas, draw, staff, system, staff_y, label_y)
 
-    draw_staff(
-        draw, TREBLE, STAFF_TOP_Y, treble_notes, key_timeline,
-        80, canvas_width, chineseFont, music_font, treble_measures, None, img
-    )
-
-    if bass_part:
-        draw_staff(
-            draw, BASS, BASS_TOP_Y, bass_notes, key_timeline,
-            80, canvas_width, chineseFont, music_font, bass_measures, None, img
-        )
-
-    img.save(output_path)
-    img.show()
+    canvas.save(output_path)
+    canvas.show()
     print(f"✅ 七线谱已保存到: {output_path}")
 
 
 # --------------------------------- 文件解析 ---------------------------------
 
+def normalize_abc_voices(text):
+    """
+    music21 只会按数字编号（V:1、V:2）拆分声部，而且要求每个声部的内容连在一起；
+    遇到 [V:RH] 这样的命名声部会把左右手首尾相接成一个声部。
+    这里把同一声部的各行归到一起，并按出现顺序改成数字编号。
+    """
+    key_line = re.search(r"(?m)^K:.*$", text)
+    if key_line is None:
+        return text
+    head, body = text[:key_line.end()], text[key_line.end():]
+
+    voices = {}
+    common = []        # 第一个声部标记之前的内容
+    current = common
+    for line in body.strip("\n").split("\n"):
+        match = re.match(r"\[V:\s*([^\]\s]+)[^\]]*\]\s*(.*)|V:\s*(\S+)", line)
+        if match:
+            current = voices.setdefault(match.group(1) or match.group(3), [])
+            line = match.group(2)
+        if line:
+            current.append(line)
+    if not voices:
+        return text
+
+    head = re.sub(r"(?m)^V:.*\n", "", head)
+    lines = [head] + common
+    for number, content in enumerate(voices.values(), start=1):
+        lines += [f"V:{number}"] + content
+    return "\n".join(lines) + "\n"
+
+
 def parse(filePath: str):
-    if (
-        filePath.endswith(".abc")
-        or filePath.endswith(".musicxml")
-        or filePath.endswith(".mxl")
-    ):
+    if filePath.endswith(".abc"):
+        with open(filePath, "rb") as f:
+            data = f.read()
+        try:
+            text = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            text = data.decode("gb18030")  # 老的中文 abc 文件
+        text = text.replace("\r\n", "\n")
+        return music21.converter.parse(normalize_abc_voices(text), format="abc")
+    elif filePath.endswith(".musicxml") or filePath.endswith(".mxl"):
         return music21.converter.parse(filePath)
     else:
         print("Invalid file type")
@@ -402,19 +548,10 @@ if __name__ == "__main__":
     print(f"声部数量: {len(score.parts)}")
     if features.check("raqm"):
         print("✅ 系统支持 RAQM 布局引擎，将启用高级字体特性。")
-        LAYOUT_ENGINE = ImageFont.Layout.RAQM
     else:
         print("⚠️ 系统不支持 RAQM。将使用基础布局。")
-        LAYOUT_ENGINE = None
 
-    try:
-        chineseFont = ImageFont.truetype("assets/puhuiti.otf", 16)
-        smallFont = ImageFont.truetype("assets/puhuiti.otf", 10)
-        music_font = ImageFont.truetype(
-            "assets/bravura-bravura-1.392/redist/otf/BravuraText.otf", 20
-        )
-    except Exception as e:
-        print("⚠️ 找不到字体文件，将使用默认字体。")
-    musicFontPath = "assets/bravura-bravura-1.392/redist/otf/BravuraText.otf"
+    chineseFont = ImageFont.truetype("assets/puhuiti.otf", 16)
+    smallFont = ImageFont.truetype("assets/puhuiti.otf", 10)
 
     draw_seven_staff(score, args.output)
